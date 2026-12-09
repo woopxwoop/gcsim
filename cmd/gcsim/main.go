@@ -79,7 +79,8 @@ func mainImpl() error {
 - fixed_substats_count (default = 2): Amount of fixed substats that are assigned to all substats
 - fine_tune (default = 1): Set to 0 to disable fine tune step of substat optimizer.
 - show_substat_scalars (default = 1): Set to 0 to disable formatting substats by their scalars in the resulting config.
-- rebalance (default = 0): Set to 1 to rebalance after the DMG prune: move liquid from heavily stacked substats into empty substats (e.g. high indiv_liquid_cap leaving 0 CR).`)
+- rebalance (default = 0): Set to 1 to rebalance after the DMG prune: move liquid from heavily stacked substats into empty substats (e.g. high indiv_liquid_cap leaving 0 CR).
+- replay (default = 0): Set to 1 to use the experimental hit-replay DMG optimizer: record hits once, search substats against them, re-sim to validate.`)
 	flag.StringVar(&opt.cpuprofile, "cpuprofile", "", `write cpu profile to a file. supply file path (otherwise empty string for disabled). 
 can be viewed in the browser via "go tool pprof -http=localhost:3000 cpu.prof" (insert your desired host/port/filename, requires Graphviz)`)
 	flag.StringVar(&opt.memprofile, "memprofile", "", `write memory profile to a file. supply file path (otherwise empty string for disabled). 
