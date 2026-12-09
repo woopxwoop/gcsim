@@ -27,6 +27,10 @@ func RunSubstatOptim(simopt simulator.Options, verbose bool, additionalOptions s
 		"show_substat_scalars":  1,
 		// 0 = prune only (default). 1 = gradient rebalance of over-stacked liquid after the DMG prune.
 		"rebalance": 0,
+		// 1 = experimental hit-replay DMG optimizer instead of the finite-difference prune.
+		"replay": 0,
+		// 1 = log replay-predicted vs real per-substat DPS changes (diagnostic, slow).
+		"replay_diag": 0,
 	}
 
 	if verbose {

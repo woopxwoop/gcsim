@@ -16,6 +16,9 @@ import (
 //
 // TODO: Automatically increase iteration count when stddev is very high?
 func (stats *SubstatOptimizerDetails) optimizeNonERSubstats() []string {
+	if stats.optimizer.optionsMap["replay"] > 0 {
+		return stats.optimizeNonERSubstatsReplay()
+	}
 	var (
 		opDebug   []string
 		charDebug []string
