@@ -12,6 +12,7 @@ import (
 type CustomDamageStatsBuffer struct {
 	ExpectedDmgCumu []float64
 	duration        int
+	seed            int64
 }
 
 func OptimizerDmgStat(core *core.Core) (CollectorCustomStats[CustomDamageStatsBuffer], error) {
@@ -44,18 +45,24 @@ func OptimizerDmgStat(core *core.Core) (CollectorCustomStats[CustomDamageStatsBu
 
 func (b CustomDamageStatsBuffer) Flush(core *core.Core) CustomDamageStatsBuffer {
 	b.duration = core.F
+	b.seed = core.Seed
 	return b
 }
 
 type CustomDamageAggBuffer struct {
 	ExpectedDps     []float64
 	CharExpectedDps [][]float64
+	// BySeed maps each iteration's sim seed to its total expected DPS. Workers finish out
+	// of order, so this is what lets two runs started from the same seed be paired per
+	// iteration (ExpectedDps is sorted on Flush and loses that alignment).
+	BySeed map[int64]float64
 }
 
 func NewDamageAggBuffer(cfg *info.ActionList) CustomDamageAggBuffer {
 	charCount := len(cfg.Characters)
 	return CustomDamageAggBuffer{
 		CharExpectedDps: make([][]float64, charCount),
+		BySeed:          make(map[int64]float64),
 	}
 }
 
@@ -68,6 +75,9 @@ func (agg *CustomDamageAggBuffer) Add(b CustomDamageStatsBuffer) {
 		totalExpectedDPS += charExpectedDps
 	}
 	agg.ExpectedDps = append(agg.ExpectedDps, totalExpectedDPS)
+	if agg.BySeed != nil {
+		agg.BySeed[b.seed] = totalExpectedDPS
+	}
 }
 
 func (agg *CustomDamageAggBuffer) Flush() {

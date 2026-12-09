@@ -1,6 +1,8 @@
 package optstats
 
 import (
+	"slices"
+
 	"github.com/genshinsim/gcsim/pkg/core"
 	"github.com/genshinsim/gcsim/pkg/core/attacks"
 	"github.com/genshinsim/gcsim/pkg/core/attributes"
@@ -95,7 +97,11 @@ type HitRecord struct {
 type HitStatsBuffer struct {
 	hits     map[HitRecord]int
 	duration int
+	base     [info.MaxChars]BaseStats
 }
+
+// BaseStats is a character's base ATK/HP/DEF (character + weapon), constant for a sim.
+type BaseStats struct{ ATK, HP, DEF float64 }
 
 type pooledKey struct {
 	tag   attacks.AttackTag
@@ -151,6 +157,9 @@ func OptimizerHitStat(c *core.Core) (CollectorCustomStats[HitStatsBuffer], error
 
 func (b HitStatsBuffer) Flush(c *core.Core) HitStatsBuffer {
 	b.duration = c.F
+	for i, char := range c.Player.Chars() {
+		b.base[i] = BaseStats{char.BaseStats[attributes.BaseATK], char.BaseStats[attributes.BaseHP], char.BaseStats[attributes.BaseDEF]}
+	}
 	return b
 }
 
@@ -399,6 +408,7 @@ type HitTable struct {
 	involving  [][]int
 	merged     map[HitRecord]float64
 	iterations int
+	base       []BaseStats
 }
 
 func NewHitTable(charCount int) *HitTable {
@@ -411,11 +421,17 @@ func NewHitTable(charCount int) *HitTable {
 // Add is the per-iteration aggregator passed to RunWithConfigCustomStats.
 func (t *HitTable) Add(b HitStatsBuffer) {
 	t.iterations++
+	if t.base == nil {
+		t.base = slices.Clone(b.base[:len(t.involving)])
+	}
 	seconds := float64(b.duration) / 60.0
 	for h, n := range b.hits {
 		t.merged[h] += float64(n) / seconds
 	}
 }
+
+// Base returns character i's base ATK/HP/DEF.
+func (t *HitTable) Base(i int) BaseStats { return t.base[i] }
 
 // Flush finalizes weights after all iterations have been added.
 func (t *HitTable) Flush() {

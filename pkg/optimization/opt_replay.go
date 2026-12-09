@@ -30,9 +30,6 @@ import (
 const (
 	replayIterations = 100
 	replayMaxRounds  = 4
-	// Characters with less than this share of team DPS are mostly valued for buffing
-	// others, which replay cannot see; they fall back to the sim-based prune.
-	replayMinDpsShare = 0.05
 	// A proposal whose real DPS misses the prediction by more than this fraction
 	// triggers another record-and-search round.
 	replayStaleMiss = 0.005
@@ -45,6 +42,10 @@ const (
 
 // replayProbeStats are the substats gcsim buffs and conversions scale on. CR/CD feed
 // only the damage formula (measured hidden gradient exactly 0), so they are not probed.
+// replayHiddenStats carry a correction: the probed stats plus the flat stats derived
+// from them (see deriveFlatHidden).
+var replayHiddenStats = []attributes.Stat{attributes.HPP, attributes.ATKP, attributes.DEFP, attributes.EM, attributes.HP, attributes.ATK, attributes.DEF}
+
 var replayProbeStats = []attributes.Stat{attributes.HPP, attributes.ATKP, attributes.DEFP, attributes.EM}
 
 func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
@@ -71,8 +72,8 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 	charDps, frozenDps := table.Attribution()
 	teamDps := table.TeamDps(table.NewDeltas())
 
-	// Decide once which characters replay owns; the rest use the existing prune.
-	useReplay := make([]bool, charCount)
+	// Every character is searched by replay: what replay can't see (a support's buffs)
+	// is measured by the probes below.
 	for i := range charCount {
 		share := 0.0
 		if teamDps > 0 {
@@ -82,10 +83,8 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 		if charDps[i] > 0 {
 			frozen = frozenDps[i] / charDps[i]
 		}
-		useReplay[i] = share >= replayMinDpsShare
-		opDebug = append(opDebug, fmt.Sprintf("%v: %.1f%% of team DPS, %d distinct hits, %.1f%% frozen -> %s",
-			stats.charProfilesCopy[i].Base.Key, 100*share, table.Distinct(i), 100*frozen,
-			map[bool]string{true: "replay", false: "sim prune"}[useReplay[i]]))
+		opDebug = append(opDebug, fmt.Sprintf("%v: %.1f%% of team DPS, %d distinct hits, %.1f%% frozen",
+			stats.charProfilesCopy[i].Base.Key, 100*share, table.Distinct(i), 100*frozen))
 	}
 
 	prevDps := teamDps
@@ -96,7 +95,7 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 	for round := range replayMaxRounds {
 		if round > 0 {
 			var probeLog []string
-			hidden, probeLog = stats.measureHiddenGradients(seed, useReplay)
+			hidden, probeLog = stats.measureHiddenGradients(seed)
 			opDebug = append(opDebug, probeLog...)
 		}
 		// The table was recorded at this allocation; deltas are relative to it. Characters
@@ -105,17 +104,11 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 		before := stats.snapshotAllocation()
 		deltas := table.NewDeltas()
 		for i := range charCount {
-			if !useReplay[i] {
-				continue
-			}
 			alloc := stats.searchAllocationReplay(table, i, before, deltas, &hidden[i])
 			deltas[i] = stats.rollDelta(i, alloc, before[i])
 			stats.applyAllocation(i, alloc)
 		}
-		predicted := table.TeamDps(deltas)
-		for i := range charCount {
-			predicted += hiddenTerm(&hidden[i], stats.charSubstatFinal[i], before[i])
-		}
+		predicted := stats.predictReplay(table, hidden, before)
 		// Same allocation as last round: the model has nothing new to say. Skip the sim.
 		if slices.EqualFunc(before, stats.charSubstatFinal, slices.Equal) {
 			opDebug = append(opDebug, fmt.Sprintf("replay round %d: converged (no change)", round+1))
@@ -128,6 +121,21 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 			round+1, prevDps, predicted, newDps))
 
 		accept, keepGoing := acceptReplayProposal(prevDps, predicted, newDps, round)
+		// Trust region: a rejected step usually overshot a threshold the linear correction
+		// can't see. Retry halfway before giving up.
+		if !accept {
+			proposal := stats.snapshotAllocation()
+			half := halfwayAllocation(before, proposal)
+			if !slices.EqualFunc(half, before, slices.Equal) && !slices.EqualFunc(half, proposal, slices.Equal) {
+				stats.restoreAllocation(half)
+				predicted = stats.predictReplay(table, hidden, before)
+				next = stats.recordHits(seed)
+				newDps = next.TeamDps(next.NewDeltas())
+				opDebug = append(opDebug, fmt.Sprintf("replay round %d (half step): prev=%.0f predicted=%.0f actual=%.0f",
+					round+1, prevDps, predicted, newDps))
+				accept, keepGoing = acceptReplayProposal(prevDps, predicted, newDps, round)
+			}
+		}
 		if !accept {
 			stats.restoreAllocation(before)
 			opDebug = append(opDebug, "replay: proposal rejected, keeping previous allocation")
@@ -144,19 +152,9 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstatsReplay() []string {
 	}
 
 	for i := range charCount {
-		if useReplay[i] {
-			stats.charRelevantSubstats[i] = stats.finalizeRelevantSubstats(i)
-			opDebug = append(opDebug, fmt.Sprintf("%v", stats.charProfilesCopy[i].Base.Key),
-				PrettyPrintStatsCounts(stats.charSubstatFinal[i]))
-			continue
-		}
-		// The prune subtracts the Fav bias itself; put it back so it is not removed twice.
-		if stats.charWithFavonius[i] {
-			stats.charProfilesCopy[i].Stats[attributes.CR] += FavCritRateBias * stats.substatValues[attributes.CR] * stats.charSubstatRarityMod[i]
-		}
-		stats.simcfg.Settings.Iterations = 25
-		opDebug = append(opDebug, stats.optimizeNonErSubstatsForChar(i, stats.charProfilesCopy[i])...)
-		stats.simcfg.Settings.Iterations = replayIterations
+		stats.charRelevantSubstats[i] = stats.finalizeRelevantSubstats(i)
+		opDebug = append(opDebug, fmt.Sprintf("%v", stats.charProfilesCopy[i].Base.Key),
+			PrettyPrintStatsCounts(stats.charSubstatFinal[i]))
 	}
 	return opDebug
 }
@@ -309,10 +307,69 @@ func (stats *SubstatOptimizerDetails) restoreAllocation(saved [][]int) {
 	}
 }
 
+// predictReplay is the corrected model's team DPS for the current allocation, relative to
+// the allocation the table and hidden gradients were measured at.
+func (stats *SubstatOptimizerDetails) predictReplay(table *optstats.HitTable, hidden [][attributes.EndStatType]float64, recorded [][]int) float64 {
+	deltas := table.NewDeltas()
+	sum := 0.0
+	for i := range deltas {
+		deltas[i] = stats.rollDelta(i, stats.charSubstatFinal[i], recorded[i])
+		sum += hiddenTerm(&hidden[i], stats.charSubstatFinal[i], recorded[i])
+	}
+	return table.TeamDps(deltas) + sum
+}
+
+// halfwayAllocation moves each character halfway from before toward target in whole
+// rolls, keeping target's total roll count (so the liquid budget stays fully spent).
+func halfwayAllocation(before, target [][]int) [][]int {
+	out := make([][]int, len(target))
+	for i := range target {
+		h := slices.Clone(before[i])
+		want, have := 0, 0
+		for _, s := range allLiquidSubstats {
+			h[s] = before[i][s] + (target[i][s]-before[i][s])/2
+			want += target[i][s]
+			have += h[s]
+		}
+		// Integer halving rounds toward before; settle the difference toward target.
+		for _, s := range allLiquidSubstats {
+			for have < want && h[s] < target[i][s] {
+				h[s]++
+				have++
+			}
+			for have > want && h[s] > target[i][s] {
+				h[s]--
+				have--
+			}
+		}
+		out[i] = h
+	}
+	return out
+}
+
+// deriveFlatHidden fills the flat ATK/HP/DEF corrections from the percent ones. Buffs
+// that scale on a character's total ATK (HP, DEF) see one flat roll as flat/(base*pct)
+// of a percent roll, so the hidden value scales by that ratio. Buffs on base stats only
+// measure 0 for the percent stat too, so they stay 0 here as they should.
+func (stats *SubstatOptimizerDetails) deriveFlatHidden(h *[attributes.EndStatType]float64, base optstats.BaseStats, idxChar int) {
+	for _, p := range []struct {
+		pct, flat attributes.Stat
+		base      float64
+	}{
+		{attributes.ATKP, attributes.ATK, base.ATK},
+		{attributes.HPP, attributes.HP, base.HP},
+		{attributes.DEFP, attributes.DEF, base.DEF},
+	} {
+		if p.base > 0 && stats.substatValues[p.pct] > 0 {
+			h[p.flat] = h[p.pct] * stats.substatValues[p.flat] / (p.base * stats.substatValues[p.pct])
+		}
+	}
+}
+
 // hiddenTerm is the gradient correction for moving from the recorded allocation to alloc.
 func hiddenTerm(hidden *[attributes.EndStatType]float64, alloc, recorded []int) float64 {
 	sum := 0.0
-	for _, s := range replayProbeStats {
+	for _, s := range replayHiddenStats {
 		sum += hidden[s] * float64(alloc[s]-recorded[s])
 	}
 	return sum
@@ -335,9 +392,9 @@ func (stats *SubstatOptimizerDetails) probeStat(seed int64, base *optstats.HitTa
 	return pred, probe.TeamDps(probe.NewDeltas()) - baseDps
 }
 
-// measureHiddenGradients probes replayProbeStats for every replay-owned character at the
+// measureHiddenGradients probes replayProbeStats for every character at the
 // current allocation and returns the per-roll gap between real and replay-predicted DPS.
-func (stats *SubstatOptimizerDetails) measureHiddenGradients(seed int64, useReplay []bool) ([][attributes.EndStatType]float64, []string) {
+func (stats *SubstatOptimizerDetails) measureHiddenGradients(seed int64) ([][attributes.EndStatType]float64, []string) {
 	iter := stats.simcfg.Settings.Iterations
 	stats.simcfg.Settings.Iterations = replayProbeIterations
 	defer func() { stats.simcfg.Settings.Iterations = iter }()
@@ -346,9 +403,6 @@ func (stats *SubstatOptimizerDetails) measureHiddenGradients(seed int64, useRepl
 	hidden := make([][attributes.EndStatType]float64, len(stats.charProfilesCopy))
 	var log []string
 	for i := range stats.charProfilesCopy {
-		if !useReplay[i] {
-			continue
-		}
 		line := fmt.Sprintf("  hidden/roll %-12v", stats.charProfilesCopy[i].Base.Key)
 		for _, s := range replayProbeStats {
 			// Probe upward, or downward at the cap (swaps away from a capped stat need its
@@ -364,6 +418,8 @@ func (stats *SubstatOptimizerDetails) measureHiddenGradients(seed int64, useRepl
 			hidden[i][s] = (real - pred) / float64(rolls)
 			line += fmt.Sprintf(" %s=%+.0f", attributes.StatTypeString[s], hidden[i][s])
 		}
+		stats.deriveFlatHidden(&hidden[i], base.Base(i), i)
+		line += fmt.Sprintf(" | derived hp=%+.0f atk=%+.0f def=%+.0f", hidden[i][attributes.HP], hidden[i][attributes.ATK], hidden[i][attributes.DEF])
 		log = append(log, line)
 	}
 	return hidden, log
@@ -377,7 +433,7 @@ func (stats *SubstatOptimizerDetails) diagnoseHiddenGradients(seed int64, table 
 	out := []string{fmt.Sprintf("replay_diag: +2 rolls each, base=%.0f (pred = replay, real = sim, hidden = real-pred)", base)}
 	for i := range stats.charProfilesCopy {
 		line := fmt.Sprintf("  %-12v", stats.charProfilesCopy[i].Base.Key)
-		for _, s := range coreLiquidSubstats {
+		for _, s := range append(slices.Clone(coreLiquidSubstats), attributes.ATK, attributes.HP, attributes.DEF) {
 			pred, real := stats.probeStat(seed, table, i, s, 2)
 			line += fmt.Sprintf(" | %s pred=%+6.0f real=%+6.0f hidden=%+6.0f", attributes.StatTypeString[s], pred, real, real-pred)
 		}
