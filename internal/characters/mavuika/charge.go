@@ -15,16 +15,15 @@ import (
 )
 
 var (
-	chargeFrames           []int
-	bikeChargeFrames       []int
-	bikeChargeFinalFrames  []int
-	bikeHittableEntityList []HittableEntity
+	chargeFrames          []int
+	bikeChargeFrames      []int
+	bikeChargeFinalFrames []int
 )
 
 // Minimum CA time before CAF anim is 50f
 var (
 	bikeChargeAttackMinimumDuration = 50
-	bikeChargeAttackStartupHitmark  = 35
+	bikeChargeAttackStartupHitmark  = 34
 )
 
 // Maximum CA time before CAF anim is 375f
@@ -43,7 +42,7 @@ var (
 )
 
 const (
-	chargeHitmark                = 40
+	chargeHitmark                = 79
 	bikeChargeAttackICD          = 42  // Minimum time between CA hits
 	bikeChargeAttackSpinFrames   = 45  // One revolution every ~45f
 	bikeChargeAttackHitboxRadius = 3   // Placeholder
@@ -53,12 +52,13 @@ const (
 )
 
 func init() {
-	chargeFrames = frames.InitAbilSlice(48)
-	chargeFrames[action.ActionBurst] = 50
+	chargeFrames = frames.InitAbilSlice(99)
+	chargeFrames[action.ActionAttack] = 98
+	chargeFrames[action.ActionCharge] = 98
 	chargeFrames[action.ActionDash] = chargeHitmark
 	chargeFrames[action.ActionJump] = chargeHitmark
-	chargeFrames[action.ActionSwap] = 50
-	chargeFrames[action.ActionWalk] = 60
+	chargeFrames[action.ActionSkill] = 98 // TODO 99 for tap E, 97 for hold E, 97 for recast E
+	chargeFrames[action.ActionWalk] = 98
 
 	// These static counts are rarely used. Zero values will cancel on the dynamic hitmark. Actions not listed will queue into CAF
 	bikeChargeFrames = frames.InitAbilSlice(bikeChargeAttackMinimumDuration + bikeChargeFinalHitmark)
@@ -168,7 +168,9 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 
 	// Check if a continuing CA or new
 	skippedWindupFrames := 0
+	segmented := true
 	if c.Core.Player.CurrentState() != action.ChargeAttackState || c.caState.StartFrame == 0 {
+		segmented = false
 		c.caState = ChargeState{}
 		startFrame := c.Core.F
 		c.caState.StartFrame = startFrame
@@ -181,7 +183,7 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 		skippedWindupFrames = c.GetSkippedWindupFrames(bufferedFrames)
 		// If the full windup is not skipped, mav's ca windup will proc n0 abilities like Yelan/XQ
 		if skippedWindupFrames < 15 {
-			c.Core.Events.Emit(event.OnStateChange, action.NormalAttackState, action.NormalAttackState)
+			c.Core.Events.Emit(event.OnStateChange, action.NormalAttackState, action.NormalAttackState, false)
 		}
 		c.caState.skippedWindupF = skippedWindupFrames // Used for syncing CA frames on CA hook
 
@@ -197,7 +199,7 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 	isForceFinalHit := false // Used when exceeding CA duration, forces CAF
 
 	if final == 1 {
-		return c.BikeChargeAttackFinal(0, skippedWindupFrames)
+		return c.BikeChargeAttackFinal(0, skippedWindupFrames, segmented)
 	}
 
 	// Do not allow starting with a partial CA hold
@@ -207,11 +209,14 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 		// Hold CA logic
 		c.HoldBikeChargeAttack(durationCA, skippedWindupFrames, bikeHittableEntities)
 	} else {
-		hasValidTarget, ai, err := c.HasValidTargetCheck(bikeHittableEntities)
+		hasValidTarget := c.HasValidTargetCheck(bikeHittableEntities)
 		if !hasValidTarget {
-			return ai, err
+			c.Core.Log.NewEvent("Mav's CA has no valid targets, defaulting to max buffered frames", glog.LogCharacterEvent, c.Index())
+			durationCA = maxBufferedBikeChargeFrames + 2 // Arbitrary
+			c.HoldBikeChargeAttack(durationCA, skippedWindupFrames, bikeHittableEntities)
+		} else {
+			durationCA = c.CountBikeChargeAttack(1, skippedWindupFrames, bikeHittableEntities, nightSoulDuration)
 		}
-		durationCA = c.CountBikeChargeAttack(1, skippedWindupFrames, bikeHittableEntities, nightSoulDuration)
 	}
 
 	// Add any existing CA frames
@@ -223,7 +228,7 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 	}
 
 	if isForceFinalHit {
-		return c.BikeChargeAttackFinal(durationCA, skippedWindupFrames)
+		return c.BikeChargeAttackFinal(durationCA, skippedWindupFrames, segmented)
 	}
 
 	// Start queue CAF for invalid actions
@@ -235,7 +240,7 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 		if c.caState.srcFrame != src {
 			return
 		}
-		c.BikeChargeAttackFinal(0, 0)
+		c.BikeChargeAttackFinal(0, 0, true)
 	}, durationCA+1)
 
 	return action.Info{
@@ -251,6 +256,7 @@ func (c *char) BikeCharge(p map[string]int) (action.Info, error) {
 		},
 		AnimationLength: durationCA + newMinSpinDuration + bikeChargeFinalFrames[action.InvalidAction],
 		CanQueueAfter:   durationCA,
+		Segmented:       segmented,
 		State:           action.ChargeAttackState,
 		OnRemoved: func(next action.AnimationState) {
 			if next != action.ChargeAttackState {
@@ -358,7 +364,7 @@ func (c *char) CountBikeChargeAttack(maxHitCount, skippedWindupFrames int, hitta
 }
 
 // CAF occurs after reaching maximum CA duration, exiting NS, or letting go of CA
-func (c *char) BikeChargeAttackFinal(caFrames, skippedWindupFrames int) (action.Info, error) {
+func (c *char) BikeChargeAttackFinal(caFrames, skippedWindupFrames int, segmented bool) (action.Info, error) {
 	bikeChargeAttackElapsedTime := c.caState.cAtkFrames + caFrames
 	var newMinSpinDuration int
 	if bikeChargeAttackElapsedTime > 0 {
@@ -398,7 +404,7 @@ func (c *char) BikeChargeAttackFinal(caFrames, skippedWindupFrames int) (action.
 			ActorIndex:       c.Index(),
 			Abil:             "Flamestrider Charged Attack (Final)",
 			AttackTag:        attacks.AttackTagExtra,
-			AdditionalTags:   []attacks.AdditionalTag{attacks.AdditionalTagNightsoul},
+			AdditionalTags:   []attacks.AttackTag{attacks.AttackTagNightsoul},
 			ICDTag:           attacks.ICDTagMavuikaFlamestrider,
 			ICDGroup:         attacks.ICDGroupDefault,
 			StrikeType:       attacks.StrikeTypeBlunt,
@@ -450,6 +456,7 @@ func (c *char) BikeChargeAttackFinal(caFrames, skippedWindupFrames int) (action.
 		Frames:          func(next action.Action) int { return bikeChargeFinalFrames[next] + caFrames },
 		AnimationLength: bikeChargeFinalFrames[action.InvalidAction] + caFrames,
 		CanQueueAfter:   bikeChargeFinalFrames[action.ActionDash] + caFrames,
+		Segmented:       segmented,
 		State:           action.ChargeAttackState,
 	}, nil
 }
@@ -459,7 +466,7 @@ func (c *char) GetBikeChargeAttackAttackInfo() info.AttackInfo {
 		ActorIndex:     c.Index(),
 		Abil:           "Flamestrider Charged Attack (Cyclic)",
 		AttackTag:      attacks.AttackTagExtra,
-		AdditionalTags: []attacks.AdditionalTag{attacks.AdditionalTagNightsoul},
+		AdditionalTags: []attacks.AttackTag{attacks.AttackTagNightsoul},
 		ICDTag:         attacks.ICDTagMavuikaFlamestrider,
 		ICDGroup:       attacks.ICDGroupDefault,
 		StrikeType:     attacks.StrikeTypeBlunt,
@@ -629,22 +636,16 @@ func (c *char) IsGadgetHittable(v info.Gadget) (HittableEntity, bool, error) {
 	return newGadget, isIntersecting, hitboxError
 }
 
-func (c *char) HasValidTargetCheck(bikeHittableEntities []HittableEntity) (bool, action.Info, error) {
-	isTargetForCountsHittable := false
+func (c *char) HasValidTargetCheck(bikeHittableEntities []HittableEntity) bool {
 	if len(bikeHittableEntities) == 0 {
-		c.SetHittableEntityList(bikeHittableEntities)
-		return false, action.Info{}, errors.New("no valid targets within flamestrider area")
+		return false
 	}
 	for _, t := range bikeHittableEntities {
 		if t.Entity == c.Core.Combat.PrimaryTarget() {
-			isTargetForCountsHittable = true
-			break
+			return true
 		}
 	}
-	if !isTargetForCountsHittable {
-		return false, action.Info{}, errors.New("primary target is not within flamestrider area")
-	}
-	return true, action.Info{}, nil
+	return false
 }
 
 // Currently used for dendro cores spawning, other movements/additions should not happen mid-CA anim
@@ -682,14 +683,6 @@ func (c *char) bikeChargeAttackHook() {
 
 func (c *char) bikeChargeAttackUnhook() {
 	c.Core.Events.Unsubscribe(event.OnDendroCore, "mavuika-bike-gadget-check")
-}
-
-func (*char) SetHittableEntityList(bikeHittableEntities []HittableEntity) {
-	bikeHittableEntityList = bikeHittableEntities
-}
-
-func (*char) GetHittableEntityList() []HittableEntity {
-	return bikeHittableEntityList
 }
 
 // Iterate through CA frames, starting at hitmark
