@@ -25,6 +25,8 @@ func RunSubstatOptim(simopt simulator.Options, verbose bool, additionalOptions s
 		"verbose":               0,
 		"fine_tune":             1,
 		"show_substat_scalars":  1,
+		// 0 = prune only (default). 1 = gradient rebalance of over-stacked liquid after the DMG prune.
+		"rebalance": 0,
 	}
 
 	if verbose {

@@ -54,6 +54,10 @@ func (stats *SubstatOptimizerDetails) allocateSomeSubstatGradientsForChar(
 	sorted := newSlice(substatGradient...)
 	sort.Sort(sort.Reverse(sorted))
 
+	totalSubs := stats.getCharSubstatTotal(idxChar)
+	budget := stats.charTotalLiquidSubstats[idxChar]
+	excess := totalSubs - budget
+
 	for _, idxSubstat := range sorted.idx {
 		substat := relevantSubstats[idxSubstat]
 
@@ -65,10 +69,13 @@ func (stats *SubstatOptimizerDetails) allocateSomeSubstatGradientsForChar(
 			}
 		}
 
-		if stats.charSubstatFinal[idxChar][substat] > 0 {
-			amount = clamp[int](-stats.charSubstatFinal[idxChar][substat], amount, amount)
-			stats.charSubstatFinal[idxChar][substat] += amount
-			stats.charProfilesCopy[idxChar].Stats[substat] += float64(amount) * stats.substatValues[substat] * stats.charSubstatRarityMod[idxChar]
+		// Never remove more than this substat has, and never go below the liquid budget.
+		// Coarse steps (e.g. -20 when excess is only 15) previously overshot and left liquid unspent.
+		if stats.charSubstatFinal[idxChar][substat] > 0 && excess > 0 {
+			maxRemove := -min(stats.charSubstatFinal[idxChar][substat], excess)
+			removeAmount := max(amount, maxRemove)
+			stats.charSubstatFinal[idxChar][substat] += removeAmount
+			stats.charProfilesCopy[idxChar].Stats[substat] += float64(removeAmount) * stats.substatValues[substat] * stats.charSubstatRarityMod[idxChar]
 			return opDebug
 		}
 	}
@@ -83,9 +90,15 @@ func (stats *SubstatOptimizerDetails) calculateSubstatGradientsForChar(
 	relevantSubstats []attributes.Stat,
 	amount int,
 ) []float64 {
-	stats.simcfg.Characters = stats.charProfilesCopy
+	seed, initialMean := stats.evalExpectedDpsBaseline()
+	return stats.calculateSubstatGradientsForCharWithBaseline(idxChar, relevantSubstats, amount, seed, initialMean)
+}
 
-	seed := time.Now().UnixNano()
+// evalExpectedDpsBaseline runs one expected-DPS sim at the current allocation and returns
+// (seed, mean expected DPS) for finite-difference probes that must share that baseline.
+func (stats *SubstatOptimizerDetails) evalExpectedDpsBaseline() (seed int64, initialMean float64) {
+	stats.simcfg.Characters = stats.charProfilesCopy
+	seed = time.Now().UnixNano()
 	init := optstats.NewDamageAggBuffer(stats.simcfg)
 	_, err := optstats.RunWithConfigCustomStats(context.TODO(), stats.cfg, stats.file, stats.simcfg, stats.gcsl, stats.simopt, seed, optstats.OptimizerDmgStat, init.Add)
 	if err != nil {
@@ -93,13 +106,23 @@ func (stats *SubstatOptimizerDetails) calculateSubstatGradientsForChar(
 	}
 	init.Flush()
 	// TODO: Test if median or mean gives better results
-	initialMean := mean(init.ExpectedDps)
-	substatGradients := make([]float64, len(relevantSubstats))
-	// Build "gradient" by substat
-	for idxSubstat, substat := range relevantSubstats {
-		stats.charProfilesCopy[idxChar].Stats[substat] += float64(amount) * stats.substatValues[substat] * stats.charSubstatRarityMod[idxChar]
+	return seed, mean(init.ExpectedDps)
+}
 
-		stats.simcfg.Characters = stats.charProfilesCopy
+func (stats *SubstatOptimizerDetails) calculateSubstatGradientsForCharWithBaseline(
+	idxChar int,
+	relevantSubstats []attributes.Stat,
+	amount int,
+	seed int64,
+	initialMean float64,
+) []float64 {
+	substatGradients := make([]float64, len(relevantSubstats))
+	// Probes run sequentially and must stay that way: they mutate the shared
+	// charProfilesCopy in place, and RunWithConfigCustomStats shares stats.file.
+	stats.simcfg.Characters = stats.charProfilesCopy
+	for idxSubstat, substat := range relevantSubstats {
+		delta := float64(amount) * stats.substatValues[substat] * stats.charSubstatRarityMod[idxChar]
+		stats.charProfilesCopy[idxChar].Stats[substat] += delta
 
 		a := optstats.NewDamageAggBuffer(stats.simcfg)
 		_, err := optstats.RunWithConfigCustomStats(context.TODO(), stats.cfg, stats.file, stats.simcfg, stats.gcsl, stats.simopt, seed, optstats.OptimizerDmgStat, a.Add)
@@ -109,12 +132,17 @@ func (stats *SubstatOptimizerDetails) calculateSubstatGradientsForChar(
 		a.Flush()
 
 		substatGradients[idxSubstat] = mean(a.ExpectedDps) - initialMean
-		// fixes cases in which fav holders don't get enough crit rate to reliably proc fav (an important example would be fav kazuha)
-		// might give them "too much" cr (= max out liquid cr subs or overcap crit beyond 100%) but that's probably not a big deal
+		// Favonius holders need enough CR to proc reliably: strongly favor CR while the
+		// probe touches rolls below FavCritRateAllocTarget (fixed+liquid), but stop
+		// biasing above it so CR isn't pinned at the liquid cap.
 		if stats.simcfg.Settings.IgnoreBurstEnergy && stats.charWithFavonius[idxChar] && substat == attributes.CR {
-			substatGradients[idxSubstat] += 1000 * float64(amount)
+			crRolls := stats.fixedSubstatCount + stats.charSubstatFinal[idxChar][attributes.CR]
+			if min(crRolls, crRolls+amount) < FavCritRateAllocTarget {
+				substatGradients[idxSubstat] += 1000 * float64(amount)
+			}
 		}
-		stats.charProfilesCopy[idxChar].Stats[substat] -= float64(amount) * stats.substatValues[substat] * stats.charSubstatRarityMod[idxChar]
+
+		stats.charProfilesCopy[idxChar].Stats[substat] -= delta
 	}
 	return substatGradients
 }

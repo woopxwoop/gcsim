@@ -80,7 +80,8 @@ func mainImpl() error {
 - indiv_liquid_cap (default = 10): Total liquid substats that can be assigned to a single substat
 - fixed_substats_count (default = 2): Amount of fixed substats that are assigned to all substats
 - fine_tune (default = 1): Set to 0 to disable fine tune step of substat optimizer.
-- show_substat_scalars (default = 1): Set to 0 to disable formatting substats by their scalars in the resulting config.`)
+- show_substat_scalars (default = 1): Set to 0 to disable formatting substats by their scalars in the resulting config.
+- rebalance (default = 0): Set to 1 to rebalance after the DMG prune: move liquid from heavily stacked substats into empty substats (e.g. high indiv_liquid_cap leaving 0 CR).`)
 	flag.StringVar(&opt.cpuprofile, "cpuprofile", "", `write cpu profile to a file. supply file path (otherwise empty string for disabled). 
 can be viewed in the browser via "go tool pprof -http=localhost:3000 cpu.prof" (insert your desired host/port/filename, requires Graphviz)`)
 	flag.StringVar(&opt.memprofile, "memprofile", "", `write memory profile to a file. supply file path (otherwise empty string for disabled). 

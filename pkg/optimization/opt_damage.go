@@ -25,6 +25,10 @@ func (stats *SubstatOptimizerDetails) optimizeNonERSubstats() []string {
 	stats.simcfg.Settings.Iterations = 25
 	stats.simcfg.Characters = stats.charProfilesCopy
 
+	if stats.optimizer.optionsMap["rebalance"] > 0 {
+		stats.optimizer.logger.Info("Using post-prune liquid rebalance...")
+	}
+
 	for idxChar := range stats.charProfilesCopy {
 		charDebug = stats.optimizeNonErSubstatsForChar(idxChar, stats.charProfilesCopy[idxChar])
 		opDebug = append(opDebug, charDebug...)
@@ -72,7 +76,7 @@ func (stats *SubstatOptimizerDetails) optimizeNonErSubstatsForChar(
 		amount := -1
 		switch {
 		case totalSubs-stats.charTotalLiquidSubstats[idxChar] >= 15:
-			amount = -20 // will get clamped to either 10/8 depending on the substat limit
+			amount = -20 // clamped to remaining excess / current stacks in allocate
 		case totalSubs-stats.charTotalLiquidSubstats[idxChar] >= 8:
 			amount = -5
 		case totalSubs-stats.charTotalLiquidSubstats[idxChar] >= 4:
@@ -111,7 +115,227 @@ func (stats *SubstatOptimizerDetails) optimizeNonErSubstatsForChar(
 		}
 		stats.optimizer.logger.Debug(PrettyPrintStatsCounts(stats.charSubstatFinal[idxChar]))
 	}
+
+	// Greedy high-cap pruning over-concentrates (e.g. HP%/CD with 0 CR). Rebalance by gradient.
+	if stats.optimizer.optionsMap["rebalance"] > 0 && stats.needsLiquidRebalance(idxChar) {
+		// Each debug line is one roll move; no lines means the allocation is untouched.
+		if rebalanceDebug := stats.rebalanceLiquidSubstatsForChar(idxChar); len(rebalanceDebug) > 0 {
+			opDebug = append(opDebug, rebalanceDebug...)
+			// Rolls moved into stats the prune dropped, so the fine-tune candidate list
+			// from the prune is stale. Leave it alone otherwise: rebuilding it re-adds
+			// zero-gradient stats (HP% on ATK scalers) and costs a probe sim each.
+			stats.charRelevantSubstats[idxChar] = stats.finalizeRelevantSubstats(idxChar)
+		}
+	}
+
 	opDebug = append(opDebug, PrettyPrintStatsCounts(stats.charSubstatFinal[idxChar]))
 	stats.optimizer.logger.Debug(char.Base.Key, " has relevant substats:", stats.charRelevantSubstats[idxChar])
+	return opDebug
+}
+
+var allLiquidSubstats = []attributes.Stat{
+	attributes.HPP,
+	attributes.HP,
+	attributes.DEFP,
+	attributes.DEF,
+	attributes.ATKP,
+	attributes.ATK,
+	attributes.CR,
+	attributes.CD,
+	attributes.EM,
+}
+
+// Core scaling stats always eligible to receive liquid during rebalance / fine-tune.
+var coreLiquidSubstats = []attributes.Stat{
+	attributes.HPP,
+	attributes.ATKP,
+	attributes.CR,
+	attributes.CD,
+	attributes.EM,
+}
+
+const (
+	// richLiquidStack is the liquid count at which a substat is considered over-stacked
+	// and may donate rolls during rebalance.
+	richLiquidStack = 8
+	// minSwapGain is the expected-DPS gain a swap must clear to be taken. Matches the ER
+	// fine-tune floor in opt_allstats and keeps gradient noise from driving swaps.
+	minSwapGain = 100.0
+)
+
+// finalizeRelevantSubstats builds the per-char list used by ER fine-tune: core scaling
+// stats that can still change, plus any non-core stat that still holds liquid.
+func (stats *SubstatOptimizerDetails) finalizeRelevantSubstats(idxChar int) []attributes.Stat {
+	seen := make(map[attributes.Stat]bool)
+	var out []attributes.Stat
+	for _, substat := range coreLiquidSubstats {
+		if stats.charSubstatFinal[idxChar][substat] < stats.charSubstatLimits[idxChar][substat] ||
+			stats.charSubstatFinal[idxChar][substat] > 0 {
+			out = append(out, substat)
+			seen[substat] = true
+		}
+	}
+	for _, substat := range allLiquidSubstats {
+		if !seen[substat] && stats.charSubstatFinal[idxChar][substat] > 0 {
+			out = append(out, substat)
+		}
+	}
+	return out
+}
+
+// starvedCoreSubstats returns core scalers that hold no liquid but are allowed some.
+func (stats *SubstatOptimizerDetails) starvedCoreSubstats(idxChar int) []attributes.Stat {
+	var out []attributes.Stat
+	for _, substat := range coreLiquidSubstats {
+		if stats.charSubstatFinal[idxChar][substat] == 0 &&
+			stats.charSubstatLimits[idxChar][substat] > 0 {
+			out = append(out, substat)
+		}
+	}
+	return out
+}
+
+// richDonorSubstats returns substats stacked high enough to donate during rebalance.
+// Favonius holders never donate CR (they need it for proc chance).
+func (stats *SubstatOptimizerDetails) richDonorSubstats(idxChar int) []attributes.Stat {
+	var out []attributes.Stat
+	for _, substat := range allLiquidSubstats {
+		if stats.charWithFavonius[idxChar] && substat == attributes.CR {
+			continue
+		}
+		if stats.charSubstatFinal[idxChar][substat] >= richLiquidStack {
+			out = append(out, substat)
+		}
+	}
+	return out
+}
+
+// needsLiquidRebalance is true when prune left a core scaler empty while another
+// liquid is heavily stacked — the high-cap over-concentration case rebalance fixes.
+func (stats *SubstatOptimizerDetails) needsLiquidRebalance(idxChar int) bool {
+	return len(stats.richDonorSubstats(idxChar)) > 0 && len(stats.starvedCoreSubstats(idxChar)) > 0
+}
+
+// moveLiquid transfers amount liquid rolls from one substat to another, keeping the
+// roll counts and the character's stat profile in sync.
+func (stats *SubstatOptimizerDetails) moveLiquid(idxChar int, from, to attributes.Stat, amount int) {
+	mod := stats.charSubstatRarityMod[idxChar]
+	stats.charSubstatFinal[idxChar][from] -= amount
+	stats.charProfilesCopy[idxChar].Stats[from] -= float64(amount) * stats.substatValues[from] * mod
+	stats.charSubstatFinal[idxChar][to] += amount
+	stats.charProfilesCopy[idxChar].Stats[to] += float64(amount) * stats.substatValues[to] * mod
+}
+
+// rebalanceLiquidSubstatsForChar moves liquid from the least costly donor substat
+// onto the most valuable under-cap receiver while the swap improves expected DPS.
+// This recovers from high indiv_liquid_cap over-concentration (e.g. max HP%+CD, zero CR).
+//
+// Swaps use a binary jump schedule (8, 4, 2, 1), including into CR.
+// Candidate sets stay small: only rich donors and starved core receivers.
+// CR hard-caps at 100%, so after a CR fill we peel excess one roll at a time
+// (skipped for Fav — CR is never donated).
+func (stats *SubstatOptimizerDetails) rebalanceLiquidSubstatsForChar(idxChar int) []string {
+	var opDebug []string
+	jumpSchedule := []int{8, 4, 2, 1}
+
+	lastDonor, lastReceiver := attributes.NoStat, attributes.NoStat
+	filledCR := false
+	for _, jump := range jumpSchedule {
+		donors := stats.richDonorSubstats(idxChar)
+		receivers := stats.starvedCoreSubstats(idxChar)
+		if len(donors) == 0 || len(receivers) == 0 {
+			break
+		}
+
+		// One baseline for both donor (-1) and receiver (+1) probes — same allocation.
+		seed, initialMean := stats.evalExpectedDpsBaseline()
+		lossGradients := stats.calculateSubstatGradientsForCharWithBaseline(idxChar, donors, -1, seed, initialMean)
+		gainGradients := stats.calculateSubstatGradientsForCharWithBaseline(idxChar, receivers, 1, seed, initialMean)
+
+		// Forbid immediately reversing the last swap (gradient noise A→B then B→A).
+		bestNet := minSwapGain
+		bestDonor, bestReceiver := attributes.NoStat, attributes.NoStat
+		for i, donor := range donors {
+			for j, receiver := range receivers {
+				if donor == receiver || (donor == lastReceiver && receiver == lastDonor) {
+					continue
+				}
+				if net := gainGradients[j] + lossGradients[i]; net > bestNet {
+					bestNet, bestDonor, bestReceiver = net, donor, receiver
+				}
+			}
+		}
+		if bestDonor == attributes.NoStat {
+			break
+		}
+
+		amount := jump
+		// Strip CR one at a time if it is the donor; large CR fills are peeled after.
+		if bestDonor == attributes.CR {
+			amount = 1
+		}
+		room := stats.charSubstatLimits[idxChar][bestReceiver] - stats.charSubstatFinal[idxChar][bestReceiver]
+		amount = min(amount, stats.charSubstatFinal[idxChar][bestDonor], room)
+		if amount < 1 {
+			break
+		}
+
+		stats.moveLiquid(idxChar, bestDonor, bestReceiver, amount)
+		lastDonor, lastReceiver = bestDonor, bestReceiver
+		filledCR = filledCR || bestReceiver == attributes.CR
+		opDebug = append(opDebug, fmt.Sprintf(
+			"Rebalanced %d %v -> %v (net=%.1f)",
+			amount, attributes.StatTypeString[bestDonor], attributes.StatTypeString[bestReceiver], bestNet,
+		))
+	}
+
+	if filledCR && !stats.charWithFavonius[idxChar] {
+		opDebug = append(opDebug, stats.peelExcessCritRate(idxChar)...)
+	}
+	return opDebug
+}
+
+// peelExcessCritRate walks back CR one roll at a time after a large CR fill, moving
+// each roll onto the best under-cap core while the swap still improves expected DPS.
+func (stats *SubstatOptimizerDetails) peelExcessCritRate(idxChar int) []string {
+	var opDebug []string
+
+	for stats.charSubstatFinal[idxChar][attributes.CR] > 0 {
+		var receivers []attributes.Stat
+		for _, substat := range coreLiquidSubstats {
+			if substat != attributes.CR &&
+				stats.charSubstatFinal[idxChar][substat] < stats.charSubstatLimits[idxChar][substat] {
+				receivers = append(receivers, substat)
+			}
+		}
+		if len(receivers) == 0 {
+			break
+		}
+
+		seed, initialMean := stats.evalExpectedDpsBaseline()
+		lossCR := stats.calculateSubstatGradientsForCharWithBaseline(
+			idxChar, []attributes.Stat{attributes.CR}, -1, seed, initialMean,
+		)[0]
+		gainGradients := stats.calculateSubstatGradientsForCharWithBaseline(
+			idxChar, receivers, 1, seed, initialMean,
+		)
+
+		bestNet := minSwapGain
+		bestReceiver := attributes.NoStat
+		for j, receiver := range receivers {
+			if net := gainGradients[j] + lossCR; net > bestNet {
+				bestNet, bestReceiver = net, receiver
+			}
+		}
+		if bestReceiver == attributes.NoStat {
+			break
+		}
+
+		stats.moveLiquid(idxChar, attributes.CR, bestReceiver, 1)
+		opDebug = append(opDebug, fmt.Sprintf(
+			"Peeled 1 cr -> %v (net=%.1f)",
+			attributes.StatTypeString[bestReceiver], bestNet,
+		))
+	}
 	return opDebug
 }

@@ -14,6 +14,9 @@ import (
 
 const FavCritRateBias = 8
 
+// Target fixed+liquid CR rolls for Favonius holders: gradient bias applies only below this floor.
+const FavCritRateAllocTarget = 10
+
 // Start at minimum ER
 // This is to ensure that the recommended code for preventing ER substat allocation works:
 //
