@@ -8052,6 +8052,56 @@
       "radius": 1.5
     }
   ],
+  "linnea": [
+    {
+      "ability": "attack",
+      "name": "N1",
+      "shape": "Box",
+      "center": "PrimaryTarget",
+      "offset_y": -0.5,
+      "box_x": 0.1,
+      "box_y": 1
+    },
+    {
+      "ability": "attack",
+      "name": "N2",
+      "shape": "Box",
+      "center": "PrimaryTarget",
+      "offset_y": -0.5,
+      "box_x": 0.1,
+      "box_y": 1
+    },
+    {
+      "ability": "attack",
+      "name": "N3",
+      "shape": "Box",
+      "center": "PrimaryTarget",
+      "offset_y": -0.5,
+      "box_x": 0.1,
+      "box_y": 1
+    },
+    {
+      "ability": "skill",
+      "name": "Lumi Pound-Pound Pummeler",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 3
+    },
+    {
+      "ability": "skill",
+      "name": "Lumi Heavy Overdrive Hammer",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 4
+    },
+    {
+      "ability": "skill",
+      "name": "Lumi Million Ton Crush",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 5
+    }
+  ],
   "lisa": [
     {
       "ability": "attack",
@@ -13149,6 +13199,65 @@
       "offset_y": -0.5,
       "box_x": 0.1,
       "box_y": 1
+    }
+  ],
+  "vodyanitsa": [
+    {
+      "ability": "attack",
+      "name": "N1",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 0.7
+    },
+    {
+      "ability": "attack",
+      "name": "N2",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 0.7
+    },
+    {
+      "ability": "attack",
+      "name": "N3",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 0.7
+    },
+    {
+      "ability": "attack",
+      "name": "N4",
+      "shape": "Box",
+      "center": "PrimaryTarget",
+      "box_x": 2,
+      "box_y": 10
+    },
+    {
+      "ability": "charge",
+      "name": "CA",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 2
+    },
+    {
+      "ability": "skill",
+      "name": "E-Initial",
+      "shape": "Circle",
+      "center": "Player",
+      "radius": 5.5
+    },
+    {
+      "ability": "skill",
+      "name": "E-DoT",
+      "shape": "Circle",
+      "center": "PrimaryTarget",
+      "radius": 3
+    },
+    {
+      "ability": "burst",
+      "name": "Q",
+      "shape": "Circle",
+      "center": "Player",
+      "radius": 5
     }
   ],
   "wanderer": [

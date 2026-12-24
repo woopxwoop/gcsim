@@ -46,7 +46,8 @@ const (
 	OnStellarSwirl       // target, AttackEvent
 	OnShatter            // target, AttackEvent; at the end to simplify all reaction event subs since it's normally not considered as an elemental reaction
 	ReactionEventEndDelim
-	OnDendroCore // Gadget
+	OnDendroCore    // Gadget
+	OnStellarVortex // Gadget
 	// other stuff
 	OnStamUse           // abil
 	OnShielded          // shield
@@ -77,9 +78,9 @@ const (
 	OnPlunge       // nil
 	OnAimShoot     // nil
 	OnDash
-	OnSpecialReactionAttack // target, AttackEvent; event so predamagemods can be applied to the individual lunar/stellar contributions. Emitted once per contributor
-	OnMoondriftHarmony      // target, AttackEvent;
-	OnStellarVortexDetonate // src char, contribMap, AttackPattern;
+	OnSpecialReactionContrib // target, AttackEvent; event so predamagemods can be applied to the individual lunar/stellar contributions. Emitted once per contributor
+	OnMoondriftHarmony       // target, AttackEvent;
+	OnStellarVortexDetonate  // src char, contribMap, AttackPattern, gadget;
 	// sim stuff
 	OnInitialize  // nil
 	OnStateChange // prev, next, segmented
