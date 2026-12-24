@@ -126,7 +126,7 @@ func OptimizerHitStat(c *core.Core) (CollectorCustomStats[HitStatsBuffer], error
 	// same tag, source and frame. Keep the contributor events to pair with that hit; their
 	// snapshots are read at damage time, after any pre-damage mods were applied.
 	pending := make(map[pooledKey][]*info.AttackEvent)
-	c.Events.Subscribe(event.OnSpecialReactionAttack, func(args ...any) {
+	c.Events.Subscribe(event.OnSpecialReactionContrib, func(args ...any) {
 		ae := args[1].(*info.AttackEvent)
 		k := pooledKey{ae.Info.AttackTag, ae.Info.DamageSrc, ae.SourceFrame}
 		pending[k] = append(pending[k], ae)
